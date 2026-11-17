@@ -5,3 +5,6 @@ __pycache__/
 config.toml
 state/
 archive/
+# 私的なスクリプトです。無視してください。
+tunnel.ps1
+upload.ps1

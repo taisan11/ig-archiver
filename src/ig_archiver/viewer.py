@@ -1,16 +1,22 @@
-"""Minimal, read-only browser for already-archived Instagram media."""
+"""Local media browser and read-only scheduler dashboard."""
 
 from __future__ import annotations
 
 import html
+import json
 import re
+import socket
 import sqlite3
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import cast
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-KINDS = ("post", "story", "instant")
+from .dashboard import STATUS_SCRIPT, render_status
+from .runtime import RuntimeStatus
+
+KINDS = ("post", "story", "instant", "note")
 MEDIA_TYPES = {
     ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
     ".webp": "image/webp", ".gif": "image/gif", ".mp4": "video/mp4",
@@ -34,6 +40,30 @@ def _safe_media(path_value: str | None, root: Path) -> Path | None:
     return path
 
 
+def _note_preview(path_value: str | None, item_key: str, root: Path) -> str:
+    """Render only registered Note content; never serve JSON as a media file."""
+    try:
+        if not path_value:
+            raise ValueError("Missing Note")
+        path = Path(path_value).resolve()
+        if (not path.is_relative_to(root) or path.name != f"{item_key}.note.json"
+                or path.stat().st_size > 2 * 1024 * 1024):
+            raise ValueError("Invalid Note path")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or str(payload.get("id")) != item_key:
+            raise ValueError("Invalid Note content")
+        return (
+            f'<p>{_escape(payload.get("text", ""))}</p>'
+            f'<p>投稿: {_escape(payload.get("created_at"))}<br>'
+            f'有効期限: {_escape(payload.get("expires_at"))}</p>'
+            '<details><summary>ノート情報（音楽などのメタデータを含む）</summary><pre>'
+            + _escape(json.dumps(payload, ensure_ascii=False, indent=2))
+            + '</pre></details>'
+        )
+    except (OSError, ValueError):
+        return "ノートのファイルなし / 読み込み不可"
+
+
 def _db_connection(path: Path) -> sqlite3.Connection:
     # The UI cannot create or write SQLite files.
     con = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True)
@@ -41,11 +71,37 @@ def _db_connection(path: Path) -> sqlite3.Connection:
     return con
 
 
-def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHandler]:
+def _item_files(con: sqlite3.Connection, kind: str, item_key: str, legacy_path: str | None) -> list:
+    # Read old databases without requiring a writer or a schema migration.
+    if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_files'").fetchone():
+        rows = con.execute(
+            "SELECT position,path FROM media_files WHERE kind=? AND item_key=? ORDER BY position",
+            (kind, item_key),
+        ).fetchall()
+        if rows:
+            return [(row["position"], row["path"]) for row in rows]
+    return [(0, legacy_path)]
+
+
+class ArchiveHTTPServer(ThreadingHTTPServer):
+    def server_bind(self) -> None:
+        # Windows SO_REUSEADDR can allow a second writer to bind the same port.
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.allow_reuse_address = False
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def create_handler(database: Path, archive_root: Path,
+                   runtime: RuntimeStatus | None = None) -> type[BaseHTTPRequestHandler]:
     database, root = database.resolve(), archive_root.resolve()
 
     class ArchiveHandler(BaseHTTPRequestHandler):
         server_version = "ig-archiver-viewer"
+
+        def log_message(self, format: str, *args: object) -> None:
+            """Silence HTTP request/protocol logs without suppressing service logs."""
+            return
 
         def _send_headers(self, status: int, content_type: str, length: int, **headers: str) -> None:
             self.send_response(status)
@@ -58,6 +114,7 @@ def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHa
             self.send_header(
                 "Content-Security-Policy",
                 "default-src 'none'; img-src 'self'; media-src 'self'; "
+                "script-src 'self'; connect-src 'self'; "
                 "form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
             )
             for key, value in headers.items():
@@ -78,7 +135,8 @@ def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHa
 
         def _dispatch(self, head: bool) -> None:
             # Prevent DNS rebinding when bound to localhost.
-            if self.server.server_address[0] in {"127.0.0.1", "::1", "localhost"}:
+            server = cast(ThreadingHTTPServer, self.server)
+            if server.server_address[0] in {"127.0.0.1", "::1", "localhost"}:
                 host = self.headers.get("Host", "").partition(":")[0].lower()
                 if host not in {"127.0.0.1", "localhost", "[::1]"}:
                     self._text(403, "Forbidden host", head)
@@ -94,6 +152,20 @@ def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHa
                 self._index(params, head)
             elif url.path == "/media":
                 self._media(params, head)
+            elif url.path == "/status":
+                try:
+                    with closing(_db_connection(database)) as con:
+                        content = render_status(con, runtime).encode("utf-8")
+                except sqlite3.Error:
+                    self._text(503, "Archive database unavailable", head)
+                    return
+                self._send_headers(200, "text/html; charset=utf-8", len(content))
+                if not head:
+                    self.wfile.write(content)
+            elif url.path == "/status.js":
+                self._send_headers(200, "text/javascript; charset=utf-8", len(STATUS_SCRIPT))
+                if not head:
+                    self.wfile.write(STATUS_SCRIPT)
             else:
                 self._text(404, "Not found", head)
 
@@ -119,12 +191,18 @@ def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHa
             where = " WHERE " + " AND ".join(filters) if filters else ""
             try:
                 with closing(_db_connection(database)) as con:
+                    dashboard = render_status(con, runtime)
                     count = con.execute("SELECT COUNT(*) FROM seen" + where, args).fetchone()[0]
                     rows = con.execute(
                         "SELECT kind, item_key, username, archived_at, path FROM seen"
                         + where + " ORDER BY archived_at DESC, item_key DESC LIMIT ? OFFSET ?",
                         [*args, PAGE_SIZE, (page - 1) * PAGE_SIZE],
                     ).fetchall()
+                    files_by_item = {
+                        (row["kind"], row["item_key"]): _item_files(
+                            con, row["kind"], row["item_key"], row["path"]
+                        ) if row["kind"] != "note" else [] for row in rows
+                    }
             except sqlite3.Error:
                 self._text(503, "Archive database unavailable", head)
                 return
@@ -139,7 +217,8 @@ def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHa
                     f'<option value="{_escape(value)}"{" selected" if value == kind else ""}>'
                     f'{_escape(label)}</option>'
                     for value, label in (
-                        ("", "すべて"), ("post", "投稿"), ("story", "ストーリー"), ("instant", "インスタント")
+                        ("", "すべて"), ("post", "投稿"), ("story", "ストーリー"),
+                        ("instant", "インスタント"), ("note", "ノート")
                     )
                 )
                 + '</select></label> '
@@ -148,18 +227,29 @@ def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHa
             )
             items = []
             for row in rows:
-                file = _safe_media(row["path"], root)
-                media_url = "/media?" + urlencode({"kind": row["kind"], "id": row["item_key"]})
-                if file is None:
-                    preview = "ファイルなし"
-                elif MEDIA_TYPES[file.suffix.lower()].startswith("image/"):
-                    preview = (
-                        f'<a href="{_escape(media_url)}">'
-                        f'<img src="{_escape(media_url)}" loading="lazy" width="180" alt="preview"></a>'
-                    )
-                else:
-                    preview = f'<video controls preload="metadata" width="240" src="{_escape(media_url)}"></video>'
-                action = f'<a href="{_escape(media_url)}">ファイルを開く</a>' if file else "—"
+                previews, actions = [], []
+                if row["kind"] == "note":
+                    previews.append(_note_preview(row["path"], row["item_key"], root))
+                for position, path_value in files_by_item[(row["kind"], row["item_key"])]:
+                    file = _safe_media(path_value, root)
+                    media_url = "/media?" + urlencode({
+                        "kind": row["kind"], "id": row["item_key"], "file": position,
+                    })
+                    if file is None:
+                        previews.append(f"{position + 1}: ファイルなし")
+                        continue
+                    if MEDIA_TYPES[file.suffix.lower()].startswith("image/"):
+                        previews.append(
+                            f'<a href="{_escape(media_url)}">'
+                            f'<img src="{_escape(media_url)}" loading="lazy" width="180" alt="preview"></a>'
+                        )
+                    else:
+                        previews.append(
+                            f'<video controls preload="metadata" width="240" src="{_escape(media_url)}"></video>'
+                        )
+                    actions.append(f'<a href="{_escape(media_url)}">ファイル {position + 1}</a>')
+                preview = "<br>".join(previews)
+                action = "<br>".join(actions) or "—"
                 items.append(
                     "<tr>"
                     f'<td>{preview}</td><td>{_escape(row["kind"])}</td>'
@@ -174,8 +264,10 @@ def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHa
             document = (
                 '<!doctype html><html lang="ja"><head><meta charset="utf-8">'
                 '<meta name="viewport" content="width=device-width, initial-scale=1">'
-                '<title>IG Archive</title></head><body>'
-                '<h1>IG Archive</h1><p>保存済みメディアの閲覧専用ページです。</p>'
+                '<title>IG Archive</title><script src="/status.js" defer></script></head><body>'
+                '<h1>IG Archive</h1>'
+                + '<section id="crawl-status" aria-label="クロール状況">' + dashboard + '</section>'
+                + '<h2>保存済みメディア</h2>'
                 + filters_html
                 + f'<p>{count} 件 / {page} ページ目（1ページ最大 {PAGE_SIZE} 件）</p>'
                 + '<table border="1" cellpadding="6"><thead><tr>'
@@ -194,7 +286,14 @@ def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHa
         def _media(self, params: dict[str, list[str]], head: bool) -> None:
             kind = params.get("kind", [""])[0]
             item_key = params.get("id", [""])[0]
-            if kind not in KINDS or not item_key or len(item_key) > 200:
+            if kind not in KINDS or kind == "note" or not item_key or len(item_key) > 200:
+                self._text(404, "Not found", head)
+                return
+            try:
+                position = int(params.get("file", ["0"])[0])
+                if position < 0 or position > 1000:
+                    raise ValueError("Invalid file position")
+            except ValueError:
                 self._text(404, "Not found", head)
                 return
             try:
@@ -202,10 +301,11 @@ def create_handler(database: Path, archive_root: Path) -> type[BaseHTTPRequestHa
                     row = con.execute(
                         "SELECT path FROM seen WHERE kind=? AND item_key=?", (kind, item_key)
                     ).fetchone()
+                    files = _item_files(con, kind, item_key, row["path"]) if row else []
             except sqlite3.Error:
                 self._text(503, "Archive database unavailable", head)
                 return
-            path = _safe_media(row["path"] if row else None, root)
+            path = _safe_media(next((value for index, value in files if index == position), None), root)
             if path is None:
                 self._text(404, "Media not found", head)
                 return
@@ -262,6 +362,6 @@ def serve_archive(
 ) -> None:
     if not database.is_file():
         raise FileNotFoundError(f"Archive database not found: {database}")
-    with ThreadingHTTPServer((host, port), create_handler(database, archive_root)) as server:
+    with ArchiveHTTPServer((host, port), create_handler(database, archive_root)) as server:
         print(f"Archive viewer: http://{host}:{server.server_port}/ (Ctrl+C to stop)")
         server.serve_forever()

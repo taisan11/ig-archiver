@@ -12,6 +12,7 @@ from .client import interactive_login, load_session
 from .config import Config, initialize_config, load_config
 from .db import ArchiveDB
 from .scheduler import run_daemon, run_once
+from .service import run_service
 from .viewer import serve_archive
 
 app = typer.Typer(no_args_is_help=True, help="Instagram archive daemon and local viewer")
@@ -69,23 +70,24 @@ def check(config: ConfigOption = Path("config.toml")) -> None:
 
 
 @app.command()
-def run(config: ConfigOption = Path("config.toml")) -> None:
-    """Run the long-lived scheduler."""
-    cfg = _cfg(config)
-    try:
-        asyncio.run(run_daemon(cfg))
-    except KeyboardInterrupt:
-        console.print("Stopped")
+def run(
+    config: ConfigOption = Path("config.toml"),
+    host: Annotated[str, typer.Option(help="Listen address (localhost by default)")] = "127.0.0.1",
+    port: Annotated[int, typer.Option(min=1, max=65535, help="HTTP listen port")] = 8765,
+    no_view: Annotated[bool, typer.Option("--no-view", help="Run only the scheduler, without the local viewer")] = False,
+) -> None:
+    """Run collection and the local dashboard together."""
+    _start(_cfg(config), host, port, headless=no_view)
 
 
 @app.command("once")
 def once_cmd(
-    job: Annotated[str, typer.Argument(help="all | instants | stories | posts")] = "all",
+    job: Annotated[str, typer.Argument(help="all | instants | stories | posts | notes")] = "all",
     config: ConfigOption = Path("config.toml"),
 ) -> None:
     """Run one archive job immediately."""
-    if job not in {"all", "instants", "stories", "posts"}:
-        console.print("[red]job must be all, instants, stories, or posts[/red]")
+    if job not in {"all", "instants", "stories", "posts", "notes"}:
+        console.print("[red]job must be all, instants, stories, posts, or notes[/red]")
         raise typer.Exit(2)
     cfg = _cfg(config)
     try:
@@ -95,6 +97,54 @@ def once_cmd(
         raise typer.Exit(1) from exc
     for name, count in result.items():
         console.print(f"{name}: {count}")
+
+
+@app.command()
+def backfill(
+    job: Annotated[str, typer.Argument(help="posts | instants | all")] = "posts",
+    config: ConfigOption = Path("config.toml"),
+    refresh: Annotated[bool, typer.Option(help="Re-download saved items and rebuild complete file manifests")] = False,
+) -> None:
+    """Manually scan all available history, skipping intact saved media by default."""
+    if job not in {"posts", "instants", "all"}:
+        console.print("[red]job must be posts, instants, or all[/red]")
+        raise typer.Exit(2)
+    cfg = _cfg(config)
+    try:
+        result = asyncio.run(run_once(cfg, job, backfill=True, refresh=refresh))
+    except Exception as exc:
+        console.print(f"[red]Backfill failed:[/red] {type(exc).__name__}: {exc}")
+        raise typer.Exit(1) from exc
+    for name, count in result.items():
+        console.print(f"{name}: {count}")
+
+
+@app.command()
+def verify(
+    config: ConfigOption = Path("config.toml"),
+    repair: Annotated[bool, typer.Option(help="Queue broken items for re-download on a later archive pass")] = False,
+) -> None:
+    """Check saved files for missing data, size changes, and SHA-256 mismatches (no login)."""
+    cfg = _cfg(config)
+    db = ArchiveDB(cfg.database)
+    broken = db.broken_items(hashes=True)
+    with db.connect() as con:
+        unverified = con.execute(
+            "SELECT COUNT(*) FROM media_files WHERE size IS NULL OR sha256 IS NULL"
+        ).fetchone()[0]
+    if unverified:
+        console.print(
+            f"[yellow]{unverified} legacy file(s) have no stored size/hash; "
+            "only existence/non-empty checks are possible. "
+            "Use backfill posts --refresh (or instants --refresh) to rebuild manifests.[/yellow]"
+        )
+    for row in broken:
+        console.print(f'{row["kind"]} {row["item_key"]} @{row["username"]}: missing or damaged media')
+        if repair:
+            db.request_repair(row["kind"], row["item_key"])
+    console.print(f"{len(broken)} broken item(s)" + ("; queued for repair" if repair else ""))
+    if broken:
+        raise typer.Exit(1)
 
 
 @app.command()
@@ -122,17 +172,25 @@ def view(
     config: ConfigOption = Path("config.toml"),
     host: Annotated[str, typer.Option(help="Listen address (localhost by default)")] = "127.0.0.1",
     port: Annotated[int, typer.Option(min=1, max=65535, help="HTTP listen port")] = 8765,
+    read_only: Annotated[bool, typer.Option("--read-only", help="Compatibility flag; view is always read-only")] = False,
 ) -> None:
-    """Browse saved media without logging into Instagram or changing archive state."""
-    cfg = _cfg(config)
-    if host not in {"127.0.0.1", "localhost", "::1"}:
+    """Browse the saved archive only; never collect or contact Instagram."""
+    _start(_cfg(config), host, port, read_only=True)
+
+
+def _start(cfg: Config, host: str, port: int, *, read_only: bool = False,
+           headless: bool = False) -> None:
+    if not headless and host not in {"127.0.0.1", "localhost", "::1"}:
         console.print("[yellow]Warning:[/yellow] This viewer has no authentication. Do not expose it to the internet.")
     try:
-        serve_archive(cfg.database, cfg.archive_root, host=host, port=port)
+        if read_only:
+            serve_archive(cfg.database, cfg.archive_root, host=host, port=port)
+        else:
+            asyncio.run(run_daemon(cfg) if headless else run_service(cfg, host=host, port=port))
     except KeyboardInterrupt:
         console.print("Stopped")
-    except OSError as exc:
-        console.print(f"[red]Viewer failed:[/red] {exc}")
+    except Exception as exc:
+        console.print(f"[red]Service failed:[/red] {type(exc).__name__}: {exc}")
         raise typer.Exit(1) from exc
 
 

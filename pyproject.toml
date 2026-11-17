@@ -5,10 +5,11 @@ description = "Small Instagram archive daemon with a local read-only viewer"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "instagrapi>=3.2.6,<4",
-    "typer>=0.28.0,<1",
+    "instagrapi>=3.2.15,<4",
+    "typer>=0.29.1,<1",
     "rich>=15.0.0,<16",
     "tzdata>=2026.6; platform_system == 'Windows'",
+    "tomlkit>=0.15.2",
 ]
 
 [project.scripts]
@@ -18,5 +19,16 @@ ig-archive = "ig_archiver.cli:app"
 requires = ["hatchling>=1.33.0,<2"]
 build-backend = "hatchling.build"
 
+# instagrapi pins Android to an older Pydantic. Keep desktop/server dependencies
+# current while retaining a separate compatible Android resolution in uv.lock.
+[tool.uv]
+constraint-dependencies = ["pydantic>=2.14.3; sys_platform != 'android'"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/ig_archiver"]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.17.5",
+    "ty>=0.0.105",
+]

@@ -5,6 +5,10 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
 
+import tomlkit
+
+from .storage import atomic_text
+
 
 @dataclass(slots=True)
 class JobSchedule:
@@ -27,6 +31,7 @@ class Config:
     instant_schedule: JobSchedule
     story_schedule: JobSchedule
     post_schedule: JobSchedule
+    note_schedule: JobSchedule
     instant_thread_amount: int
     instant_thread_message_limit: int
     instant_incoming_only: bool
@@ -58,8 +63,8 @@ def _job_schedule(section: dict, name: str) -> JobSchedule:
 
 def load_config(path: Path) -> Config:
     path = path.expanduser().resolve()
-    with path.open("rb") as f:
-        raw = tomllib.load(f)
+    source = path.read_bytes().decode("utf-8")
+    raw = tomllib.loads(source)
 
     base = path.parent
     account = raw.get("account", {})
@@ -71,6 +76,11 @@ def load_config(path: Path) -> Config:
     posts = raw.get("posts", {})
     pacing = raw.get("pacing", {})
     backoff = raw.get("backoff", {})
+    note_schedule = {
+        "times": ["07:30", "14:30", "21:30"],
+        "jitter_minutes": 20,
+        **schedule.get("notes", {}),
+    }
 
     username = str(account.get("username", "")).strip()
     if not username or username == "your_username":
@@ -89,6 +99,7 @@ def load_config(path: Path) -> Config:
         instant_schedule=_job_schedule(schedule, "instants"),
         story_schedule=_job_schedule(schedule, "stories"),
         post_schedule=_job_schedule(schedule, "posts"),
+        note_schedule=_job_schedule({"notes": note_schedule}, "notes"),
         instant_thread_amount=int(instants.get("thread_amount", 30)),
         instant_thread_message_limit=int(instants.get("thread_message_limit", 30)),
         instant_incoming_only=bool(instants.get("incoming_only", True)),
@@ -105,17 +116,46 @@ def load_config(path: Path) -> Config:
     if cfg.backoff_min_minutes < 1 or cfg.backoff_max_minutes < cfg.backoff_min_minutes:
         raise ValueError("Invalid [backoff] range")
 
+    if min(cfg.post_scan_amount, cfg.instant_thread_amount, cfg.instant_thread_message_limit) < 1:
+        raise ValueError("Scan amounts and message page sizes must be positive")
+
     for job_name, job in (
         ("instants", cfg.instant_schedule),
         ("stories", cfg.story_schedule),
         ("posts", cfg.post_schedule),
+        ("notes", cfg.note_schedule),
     ):
+        if not 0 <= job.jitter_minutes < 720:
+            raise ValueError(f"[schedule.{job_name}] jitter_minutes must be between 0 and 719")
         if job.enabled and not job.times:
             raise ValueError(f"[schedule.{job_name}] needs at least one time")
         for value in job.times:
             _validate_time(value)
 
+    _persist_note_defaults(path, source, cfg.note_schedule)
     return cfg
+
+
+def _persist_note_defaults(path: Path, source: str, defaults: JobSchedule) -> None:
+    """Make implicit Notes defaults visible, preserving existing values/comments."""
+    document = tomlkit.parse(source)
+    schedule = document.setdefault("schedule", {})
+    notes = schedule.setdefault("notes", {})
+    for key, value in (
+        ("enabled", defaults.enabled),
+        ("times", defaults.times),
+        ("jitter_minutes", defaults.jitter_minutes),
+    ):
+        notes.setdefault(key, value)
+    updated = tomlkit.dumps(document)
+    # Keep the file's newline convention even for newly inserted tables/keys.
+    newline = "\r\n" if "\r\n" in source else "\n"
+    updated = updated.replace("\r\n", "\n").replace("\n", newline)
+    if updated != source:
+        # Do not overwrite edits made while loading/validating the configuration.
+        if path.read_bytes() != source.encode("utf-8"):
+            raise ValueError("Config changed while loading; retry the command")
+        atomic_text(path, updated)
 
 
 def _validate_time(value: str) -> None:

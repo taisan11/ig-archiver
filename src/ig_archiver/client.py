@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 from getpass import getpass
+from pathlib import Path
 
 from instagrapi import Client
 from instagrapi.mixins.challenge import ChallengeChoice
 
 from .config import Config
+from .storage import atomic_json
+
+
+def save_session(cl: Client, path: Path) -> None:
+    atomic_json(path, cl.get_settings())
 
 
 def _new_client(cfg: Config) -> Client:
@@ -35,7 +41,7 @@ def interactive_login(cfg: Config) -> Client:
         cl.set_retry_config(request_timeout=0)
 
     cl.login(cfg.username, password, verification_code=verification_code)
-    cl.dump_settings(cfg.session_file)
+    save_session(cl, cfg.session_file)
     return cl
 
 

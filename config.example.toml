@@ -8,7 +8,8 @@ database = "./state/archive.sqlite3"
 save_metadata = true
 
 [targets]
-# Accounts whose posts/stories should be archived.
+# Accounts for per-account posts (and stories only if use_reels_tray = false).
+# Home tray stories and inbox Instants include all returned accounts, even if empty.
 usernames = ["instagram"]
 
 [schedule]
@@ -30,17 +31,28 @@ enabled = true
 times = ["18:00"]
 jitter_minutes = 45
 
+# Notes visible in the Direct tray (not restricted by targets).
+[schedule.notes]
+enabled = true
+times = ["07:30", "14:30", "21:30"]
+jitter_minutes = 20
+
 [instants]
+# Legacy option, accepted but no longer a total inbox thread cap.
 thread_amount = 30
+# Recent snapshot / message page size; later passes catch up across pages.
 thread_message_limit = 30
 incoming_only = true
 
 [stories]
-# Uses the home reels tray as an update index. This avoids requesting every
-# target's story feed when nothing changed.
+# Archive all accounts returned in the home reels tray, regardless of targets.
+# Skip unchanged entries unless saved files need repair.
+# Set false to request stories only for configured targets on every run.
 use_reels_tray = true
 
 [posts]
+# Requested page size (minimum 12), not a total catch-up cap.
+# Use `ig-archive backfill posts` manually for initial history.
 scan_amount = 12
 
 [pacing]
